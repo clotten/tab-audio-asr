@@ -368,6 +368,8 @@ const fakeDocument = {
 let fetchCalls = [];
 let chatHandler = null; // (messages) => string，用来模拟对话模型
 let asrReply = '这是识别结果，来自仿真。'; // 固定文本；设为 null 则按音频时长自动生成
+// 让接下来的 N 次识别请求返回 HTTP 500（测重试路径用；真机 429/5xx 曾因 res.text() 崩掉）
+let asrRejectNext = 0;
 let autoSeq = 1;
 const autoReply = (seconds) => {
   // 生成"密度合理且不复读"的文本：
@@ -499,6 +501,17 @@ async function fakeFetch(url, init) {
 
   // 识别响应延迟（测「取消整段提取」用）
   if (asrDelayMs) await new Promise((r) => setTimeout(r, asrDelayMs));
+
+  // 注入一次失败：非 2xx 的响应——走 requestText 的返回值（text 是字符串，不是函数）
+  if (asrRejectNext > 0) {
+    asrRejectNext -= 1;
+    return {
+      ok: false,
+      status: 500,
+      headers: { get: () => null },
+      text: async () => JSON.stringify({ message: 'simulated upstream failure' })
+    };
+  }
 
   return {
     ok: true,
@@ -1097,6 +1110,33 @@ console.log('\n16c) 分片 MP4（B 站 m4s）：边解边转');
   check('没有报错', !d.ingestError, String(d.ingestError));
   check('转出了句子', (s?.segments || []).filter((x) => x.text).length >= 1, String((s?.segments || []).length));
   check('分片模式也发了识别请求', fetchCalls.length - before >= 1, String(fetchCalls.length - before));
+}
+
+console.log('\n16d) 识别接口 5xx：要重试，不能被 res.text is not a function 盖掉');
+{
+  // 真机现象：长视频跑到一半遇到 429/5xx，报错却是 "第 1 段失败：res.text is not a function"
+  // （requestText 返回的 text 是字符串，错误分支还写着 res.text()）。
+  decoderMode = 'speech';
+  asrRejectNext = 1; // 第一次 500，第二次应该成功
+  const callsBefore = fetchCalls.length;
+  const res = await bus.send('popup', {
+    type: 'INGEST_URL',
+    url: 'https://cdn.example.com/retry.mp4',
+    videoKey: 'https://cdn.example.com/retry.mp4#8s'
+  });
+  check('重试用例：提取被接受', res?.ok === true, JSON.stringify(res));
+
+  let d = {};
+  for (let i = 0; i < 120; i++) {
+    await sleep(100);
+    d = store.get('asrSession')?.diag || {};
+    if (d.ingestPhase === 'done' || d.ingestPhase === 'error') break;
+  }
+  check('5xx 后重试成功（提取完成）', d.ingestPhase === 'done', JSON.stringify(d).slice(0, 200));
+  check('报错里不再出现 res.text', !/res\.text/.test(String(d.ingestError || '')), String(d.ingestError));
+  check('确实多了一次失败请求（重试过）', fetchCalls.length - callsBefore >= 3, String(fetchCalls.length - callsBefore));
+  const s2 = store.get('asrSession');
+  check('重试后仍转出了句子', (s2?.segments || []).filter((x) => x.text).length >= 1, String((s2?.segments || []).length));
 }
 
 console.log('\n17) 历史稿：重新开始/清空不会把稿子弄丢');

@@ -2171,7 +2171,7 @@ async function requestText(url, options, timeoutMs = 45000) {
   try {
     const response = await fetch(url, { ...options, signal: controller.signal });
     const text = await response.text();
-    return { ok: response.ok, status: response.status, text };
+    return { ok: response.ok, status: response.status, text, retryAfter: response.headers?.get?.('retry-after') || '' };
   } catch (err) {
     if (controller.signal.aborted) throw new Error('接口请求超时（网络太慢或服务无响应），稍后重试');
     throw err;
@@ -2221,7 +2221,10 @@ async function callTranscribe(wavBlob, index) {
       return String(parsed?.text ?? parsed?.data?.text ?? '').trim();
     }
 
-    const body = await res.text().catch(() => '');
+    // requestText 已经把正文读成字符串了（res.text 是 string，不是函数）。
+    // 之前这里还留着 res.text()，一遇到 4xx/5xx 就抛 "res.text is not a function"，
+    // 把真正的错误（比如 429 限流）盖掉了，还让重试逻辑走不到（真机踩过）。
+    const body = typeof res.text === 'string' ? res.text : '';
 
     if (res.status === 401 || res.status === 403) {
       throw new Error(`API Key 无效或没有该模型权限（HTTP ${res.status}）：${body.slice(0, 200)}`);
@@ -2239,7 +2242,16 @@ async function callTranscribe(wavBlob, index) {
       throw new Error('音频太大被拒绝（HTTP 413），把"每段秒数"调小一些。');
     }
     if ((res.status === 429 || res.status >= 500) && attempt < 3) {
-      await sleep(1500 * attempt);
+      // 429 是限流：长视频连续发几百个请求很容易撞上，退避要长一点；
+      // 接口给了 Retry-After 就听它的。5xx 是服务端抖动，短退避即可。
+      const ra = Number(res.retryAfter);
+      const waitMs =
+        Number.isFinite(ra) && ra > 0
+          ? Math.min(60000, ra * 1000)
+          : res.status === 429
+            ? 5000 * attempt
+            : 1500 * attempt;
+      await sleep(waitMs);
       continue;
     }
     throw new Error(`HTTP ${res.status}：${body.slice(0, 300)}`);
